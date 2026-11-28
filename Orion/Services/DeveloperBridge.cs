@@ -1,236 +1,228 @@
+using Microsoft.UI.Dispatching;
 using System;
-using System.Collections.Generic;
+using System.IO;
 using System.IO.Pipes;
-using System.Security.Principal;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
-using Windows.System;
 
 namespace Orion
 {
     /// &lt;summary&gt;
-    /// Local-only named-pipe developer bridge for the Orion browser.
-    /// Disabled by default; only starts when explicitly requested at launch via --dev-bridge flag.
-    /// Communication protocol: UTF-8 text lines, one command per line.
+    /// Explicit, local-only developer bridge. Disabled unless App starts it
+    /// with --dev-bridge. One pipe is exposed per profile process and access
+    /// is restricted to the current Windows user.
     /// &lt;/summary&gt;
-    public sealed class DeveloperBridge
+    internal static class DeveloperBridge
     {
         private const string ProtocolName = "orion-dev-bridge-v1";
-        private readonly string _pipeName;
-        private readonly string _profileId;
-        private readonly DispatcherQueue _dispatcherQueue;
+        private static readonly object Sync = new();
 
-        private NamedPipeServerStream? _pipe;
-        private CancellationTokenSource? _cts;
-        private volatile bool _running;
+        private static CancellationTokenSource? _cts;
+        private static Task? _loop;
+        private static DispatcherQueue? _dispatcher;
+        private static long _profileId;
+        private static string? _pipeName;
 
-        public DeveloperBridge(string profileId, DispatcherQueue dispatcherQueue)
+        public static void Start(long profileId, DispatcherQueue dispatcher)
         {
-            _profileId = profileId;
-            _dispatcherQueue = dispatcherQueue;
-            _pipeName = $"Orion.DevBridge.Profile.{profileId}";
+            ArgumentNullException.ThrowIfNull(dispatcher);
+
+            lock (Sync)
+            {
+                if (_cts != null)
+                    return;
+
+                _profileId = profileId;
+                _dispatcher = dispatcher;
+                _pipeName = $"Orion.DevBridge.Profile.{profileId}";
+                _cts = new CancellationTokenSource();
+
+                string pipeName = _pipeName;
+                CancellationToken token = _cts.Token;
+                _loop = Task.Run(() => RunAsync(pipeName, token), token);
+            }
+
+            OrionBackend.LogInfo($"DeveloperBridge: started {_pipeName}");
         }
 
-        public bool IsRunning => _running;
-
-        public static void Start(string profileId, DispatcherQueue dispatcherQueue)
+        public static void Stop()
         {
-            var bridge = new DeveloperBridge(profileId, dispatcherQueue);
-            bridge.StartServer();
+            CancellationTokenSource? cts;
+
+            lock (Sync)
+            {
+                cts = _cts;
+                if (cts == null)
+                    return;
+
+                _cts = null;
+                _loop = null;
+                _dispatcher = null;
+                _pipeName = null;
+            }
+
+            try
+            {
+                cts.Cancel();
+            }
+            finally
+            {
+                cts.Dispose();
+            }
+
+            OrionBackend.LogInfo("DeveloperBridge: stopped");
         }
 
-        private void StartServer()
+        private static async Task RunAsync(string pipeName, CancellationToken token)
         {
-            _cts = new CancellationTokenSource();
-            _running = true;
-
-            Task.Run(() => RunServer(_cts.Token), _cts.Token);
-        }
-
-        private async Task RunServer(CancellationToken ct)
-        {
-            while (!ct.IsCancellationRequested)
+            while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    _pipe = new NamedPipeServerStream(
-                        _pipeName,
+                    using var pipe = new NamedPipeServerStream(
+                        pipeName,
                         PipeDirection.InOut,
-                        1, // max 1 server instance (single client)
-                        PipeTransmissionMode.Message,
+                        1,
+                        PipeTransmissionMode.Byte,
                         PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
 
-                    await _pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                    await pipe.WaitForConnectionAsync(token).ConfigureAwait(false);
 
-                    var reader = new StreamReader(_pipe, Encoding.UTF8);
-                    var writer = new StreamWriter(_pipe, Encoding.UTF8) { AutoFlush = true };
-
-                    // Send protocol name first
-                    await writer.WriteLineAsync(ProtocolName).ConfigureAwait(false);
-
-                    while (!ct.IsCancellationRequested && _pipe.IsConnected)
+                    using var reader = new StreamReader(
+                        pipe, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false,
+                        bufferSize: 4096, leaveOpen: true);
+                    using var writer = new StreamWriter(
+                        pipe, new UTF8Encoding(false), bufferSize: 4096, leaveOpen: true)
                     {
-                        var line = await reader.ReadLineAsync().ConfigureAwait(false);
+                        AutoFlush = true
+                    };
+
+                    await writer.WriteLineAsync(JsonSerializer.Serialize(new
+                    {
+                        protocol = ProtocolName,
+                        profileId = _profileId
+                    })).ConfigureAwait(false);
+
+                    while (!token.IsCancellationRequested && pipe.IsConnected)
+                    {
+                        string? line = await reader.ReadLineAsync(token).ConfigureAwait(false);
                         if (line == null)
                             break;
 
-                        var response = HandleCommand(line.Trim(), _profileId);
+                        string response = await HandleCommandAsync(line.Trim(), token)
+                            .ConfigureAwait(false);
                         await writer.WriteLineAsync(response).ConfigureAwait(false);
                     }
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
                     break;
                 }
-                catch (Exception)
+                catch (IOException ex)
                 {
-                    // Pipe error, exit server loop
-                    break;
+                    OrionBackend.LogWarning($"DeveloperBridge: pipe error: {ex.Message}");
                 }
-                finally
+                catch (Exception ex)
                 {
-                    try { _pipe?.Dispose(); }
-                    catch { }
-                    _pipe = null;
+                    OrionBackend.LogWarning($"DeveloperBridge: {ex.GetType().Name}: {ex.Message}");
                 }
             }
-
-            _running = false;
         }
 
-        private string HandleCommand(string command, string profileId)
+        private static async Task&lt;string&gt; HandleCommandAsync(string command, CancellationToken token)
         {
-            var lower = command.ToLowerInvariant();
+            if (string.Equals(command, "ping", StringComparison.OrdinalIgnoreCase))
+            {
+                return JsonSerializer.Serialize(new { ok = true, result = "pong" });
+            }
 
-            if (string.Equals(lower, "ping", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(command, "help", StringComparison.OrdinalIgnoreCase))
             {
-                return JsonSerializer.Serialize(new { ping = true });
-            }
-            else if (string.Equals(lower, "help", StringComparison.OrdinalIgnoreCase))
-            {
-                var cmds = new string[] { "ping", "help", "status", "profile" };
-                return JsonSerializer.Serialize(new { commands = cmds });
-            }
-            else if (string.Equals(lower, "status", StringComparison.OrdinalIgnoreCase))
-            {
-                var status = new
-                {
-                    pid = Environment.ProcessId,
-                    profileId = profileId,
-                    engine = GetEngine(),
-                    windowCount = MainWindow.AllWindows.Count,
-                    running = true
-                };
-                return MarshalToDispatcher(status);
-            }
-            else if (string.Equals(lower, "profile", StringComparison.OrdinalIgnoreCase))
-            {
-                var profiles = GetProfilesViaDispatcher();
-                return MarshalToDispatcher(profiles);
-            }
-            else
-            {
-                var cmds = new string[] { "ping", "help", "status", "profile" };
                 return JsonSerializer.Serialize(new
                 {
-                    error = $"Unknown command: {command}",
-                    supported = cmds
+                    ok = true,
+                    protocol = ProtocolName,
+                    commands = new[] { "ping", "help", "status", "profile" }
                 });
             }
-        }
 
-        private static string GetEngine()
-        {
-            try
+            if (string.Equals(command, "status", StringComparison.OrdinalIgnoreCase))
             {
-                var backendType = Type.GetType("OrionBackend.OrionBackend, OrionBackend");
-                if (backendType != null)
+                object status = await OnUiThreadAsync(() =&gt; new
                 {
-                    var getProfilesMethod = backendType.GetMethod("GetProfiles", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
-                    if (getProfilesMethod != null)
-                    {
-                        var result = getProfilesMethod.Invoke(null, null);
-                        if (result is System.Collections.IEnumerable list)
+                    ok = true,
+                    pid = Environment.ProcessId,
+                    profileId = _profileId,
+                    engine = OrionBackend.IsBlinkEngine ? "blink" : "webkit",
+                    windowCount = MainWindow.AllWindows.Count,
+                    running = _cts != null
+                }, token).ConfigureAwait(false);
+
+                return JsonSerializer.Serialize(status);
+            }
+
+            if (string.Equals(command, "profile", StringComparison.OrdinalIgnoreCase))
+            {
+                object profile = await OnUiThreadAsync(() =&gt;
+                {
+                    Profile? current = OrionBackend.GetProfiles()
+                        .FirstOrDefault(p =&gt; p.Id == _profileId);
+
+                    return current == null
+                        ? (object)new { ok = false, error = "Current profile not found" }
+                        : new
                         {
-                            foreach (var item in list)
-                            {
-                                var engineProp = item.GetType().GetProperty("Engine");
-                                if (engineProp != null)
-                                {
-                                    var engine = engineProp.GetValue(item)?.ToString();
-                                    if (!string.IsNullOrEmpty(engine))
-                                        return engine;
-                                }
-                            }
-                        }
-                    }
+                            ok = true,
+                            id = current.Id,
+                            name = current.Name,
+                            engine = current.Engine
+                        };
+                }, token).ConfigureAwait(false);
+
+                return JsonSerializer.Serialize(profile);
+            }
+
+            return JsonSerializer.Serialize(new
+            {
+ ok = false,
+ error = $"Unknown command: {command}",
+ commands = new[] { "ping", "help", "status", "profile" }
+            });
+        }
+
+        private static async Task&lt;T&gt; OnUiThreadAsync&lt;T&gt;(Func&lt;T&gt; action, CancellationToken token)
+        {
+            DispatcherQueue dispatcher = _dispatcher
+ ?? throw new InvalidOperationException("DeveloperBridge is not running.");
+
+            if (dispatcher.HasThreadAccess)
+                return action();
+
+            var tcs = new TaskCompletionSource&lt;T&gt;(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+
+            if (!dispatcher.TryEnqueue(() =&gt;
+            {
+                try
+                {
+                    tcs.TrySetResult(action());
                 }
-            }
-            catch { }
-            return "blink";
-        }
-
-        private string MarshalToDispatcher(object data)
-        {
-            // Marshal to dispatcher queue for thread safety
-            var json = JsonSerializer.Serialize(data);
-            try
-            {
-                _dispatcherQueue.TryEnqueue(() =>
+                catch (Exception ex)
                 {
-                    // Dispatcher-bound operation
-                });
-            }
-            catch { }
-            return json;
-        }
-
-        private string GetProfilesViaDispatcher()
-        {
-            try
-            {
-                var profiles = OrionBackend.GetProfiles();
-                var profileList = new List&lt;object&gt;();
-                foreach (var p in profiles)
-                {
-                    profileList.Add(new
-                    {
-                        id = p.Id,
-                        name = p.Name,
-                        engine = p.Engine
-                    });
+                    tcs.TrySetException(ex);
                 }
-                return MarshalToDispatcher(profileList);
-            }
-            catch
+            }))
             {
-                var fallback = new[]
-                {
-                    new { id = _profileId, name = "Default", engine = GetEngine() }
-                };
-                return MarshalToDispatcher(fallback);
+                throw new InvalidOperationException("DeveloperBridge dispatcher is unavailable.");
             }
-        }
 
-        public void Stop()
-        {
-            try
-            {
-                _cts?.Cancel();
-                _pipe?.Close();
-                _pipe?.Dispose();
-                _pipe = null;
-            }
-            catch { }
-            finally
-            {
-                _running = false;
-                try { _cts?.Dispose(); } catch { }
-                _cts = null;
-            }
+            using CancellationTokenRegistration registration =
+                token.Register(() =&gt; tcs.TrySetCanceled(token));
+
+            return await tcs.Task.ConfigureAwait(false);
         }
     }
 }
